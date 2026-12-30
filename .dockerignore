@@ -1,0 +1,11 @@
+.env
+.git
+.venv
+data
+secrets
+credentials.json
+token.json
+service-account*.json
+__pycache__
+*.bak
+.DS_Store

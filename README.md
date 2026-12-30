@@ -1,4 +1,7 @@
-# AI Tutor: RAG with images
+# AI Tutor: RAG with images, plus Q&A over Google Drive
+
+Two features share one FastAPI app: the **tutor** (upload a PDF chapter, chat in the
+browser) and **Drive RAG** (sync Google Drive, ask questions through the API).
 
 ## Run
     python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
@@ -7,7 +10,7 @@
     uvicorn main:app --reload     # open http://localhost:8000
 The first upload downloads the embedding model, so it needs internet.
 
-## RAG pipeline
+## Tutor RAG pipeline
 1. pypdf extracts text in layout mode; detected two-column pages are read down
    the left column and then the right, and repeated page headers and footers are removed.
 2. Each page is split into 180-word chunks with 40 words of overlap.
@@ -42,5 +45,63 @@ System prompt:
 
 User prompt: `Chapter excerpts:\n[p. N] ...\n\nQuestion: ...`
 
-## API
+## Tutor API
 `POST /upload`, `POST /chat` `{topicId, question}`, `GET /images/{topicId}`
+
+## Drive RAG
+
+### Architecture
+    Google Drive -> connectors/   list and download PDF, Google Docs, TXT (read-only)
+                 -> processing/   extract, clean, chunk, incremental sync
+                 -> embedding/    bge-small-en-v1.5, batched
+                 -> search/       chunk text + embeddings + metadata, FAISS, filters
+                 -> api/          /sync-drive, /ask, /documents, answer cache -> Gemini
+
+### Connect Google Drive
+In Google Cloud Console, create a project and enable the **Google Drive API**. Then either:
+
+- **Service account:** create one, download its JSON key, and share your Drive folder with
+  the service account's email as Viewer. Set `GOOGLE_SERVICE_ACCOUNT_FILE` and
+  `GOOGLE_DRIVE_FOLDER_ID` (the last part of the folder URL) in `.env`.
+- **OAuth:** create an OAuth client of type *Desktop app*, save it as `credentials.json`,
+  and run `python -m connectors.auth` once. This writes `token.json`.
+  Set `GOOGLE_DRIVE_FOLDER_ID`, or everything your account can see will be indexed.
+
+### Use it
+    curl -X POST localhost:8000/sync-drive
+    curl -X POST localhost:8000/ask -H 'Content-Type: application/json' \
+         -d '{"query": "What is our refund policy?"}'
+
+`/ask` returns `{"answer": "...", "sources": ["refund-policy.txt"]}`. Optional fields:
+`top_k` (1-20) and `filters` with `file_names`, `doc_ids`, `mime_types`, `modified_after`.
+`/sync-drive` accepts `{"force": true}` to re-index everything. `GET /documents` lists
+what is indexed. Interactive docs are at `/docs`. If `API_KEY` is set, add `-H 'X-API-Key: ...'`.
+
+### Behaviour
+- **Chunking:** whole sentences packed up to 180 words with up to 40 words of overlap;
+  headings start new chunks; each chunk keeps doc_id, file_name, source, page and section.
+- **Incremental sync:** only new or changed files are downloaded; files deleted, trashed,
+  unshared or moved out of the folder are removed. A failed file keeps its last good copy.
+- **Caching:** query embeddings and answers are cached in memory. A sync that changes
+  anything invalidates cached answers. The `X-Cache` header shows HIT or MISS.
+- **Async:** files are downloaded and parsed four at a time, then embedded in batches.
+
+### Docker
+Put key files in `secrets/` and point `.env` at them (for example
+`GOOGLE_SERVICE_ACCOUNT_FILE=secrets/service-account.json`, or for OAuth
+`GOOGLE_TOKEN_FILE=secrets/token.json`, created on your machine first), then:
+
+    docker compose up --build
+
+The container runs as a non-root user; `data/` must be writable by it.
+
+### Sample queries and outputs
+Upload the files in `samples/` to your Drive folder, sync, then run
+`python scripts/sample_queries.py`. It saves the real responses to `SAMPLES.md`.
+
+### Limits
+- Scanned (image-only) PDFs are not OCRed; they are reported under `no_text`.
+- Files over 25 MB are skipped. Google limits Docs text export to 10 MB.
+- Run one server process: the sync lock and caches are per process.
+- Everyone who can call `/ask` can query every indexed file; Drive permissions are not
+  applied per user. Set `API_KEY` and use HTTPS before exposing the server.

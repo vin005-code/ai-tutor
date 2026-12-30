@@ -2,3 +2,9 @@
 data/
 __pycache__/
 .venv/
+credentials.json
+token.json
+service-account*.json
+secrets/
+.DS_Store
+*.bak
